@@ -53,6 +53,17 @@ file_put_contents($log, json_encode([
     'receipt_lost' => $loseReceipt,
 ], JSON_THROW_ON_ERROR).PHP_EOL, FILE_APPEND | LOCK_EX);
 
+$release = getenv('LAB_HINDSIGHT_RELEASE_RECEIPT');
+if ($loseReceipt && is_string($release) && $release !== '') {
+    $deadline = microtime(true) + 8;
+    while (! is_file($release) && microtime(true) < $deadline) {
+        usleep(20_000);
+        clearstatcache(true, $release);
+    }
+
+    return true;
+}
+
 http_response_code($status);
 header('Content-Type: application/json');
 header('Content-Length: '.strlen($body));

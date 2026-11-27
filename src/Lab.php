@@ -7,6 +7,7 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Foundation\Application as LaravelApplication;
 use Illuminate\Queue\Events\JobDebounced;
 use Illuminate\Queue\Events\JobPopping;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Queue\Events\WorkerPausing;
 use Illuminate\Queue\Events\WorkerQueuePaused;
 use Illuminate\Queue\Events\WorkerStopping;
@@ -97,6 +98,10 @@ final class Lab
             $app->singleton(Hindsight::class, static fn () => new Hindsight($hindsightUrl));
             $config->set('hindsight.queue.backoff', [0]);
             $config->set('hindsight.queue.tries', 2);
+            $app['events']->listen(JobProcessing::class, static fn (JobProcessing $event) => EventLog::write('memory.attempt', [
+                'job_id' => (string) $event->job->getJobId(),
+                'attempt' => $event->job->attempts(),
+            ]));
         }
 
         // LAB_STORAGE gives the processes of one experiment a storage directory of their own:

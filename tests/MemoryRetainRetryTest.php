@@ -6,6 +6,7 @@ use Fedoseev\Hindsight\Hindsight;
 use Lab\EventLog;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 
 final class MemoryRetainRetryTest extends ExperimentTestCase
 {
@@ -13,17 +14,18 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
 
     private const LINE = 'Container CB-403 is staged in dock D7.';
 
-    /** @return array<string, array{bool, int}> */
-    public static function operationIds(): array
+    /** @return array<string, array{bool, bool, int}> */
+    public static function interruptions(): array
     {
         return [
-            'same operation ID' => [false, 1],
-            'no operation ID' => [true, 2],
+            'truncated reply with the same operation ID' => [false, false, 1],
+            'truncated reply without an operation ID' => [false, true, 2],
+            'SIGKILL before the reply with the same operation ID' => [true, false, 1],
         ];
     }
 
-    #[DataProvider('operationIds')]
-    public function testWorkerRetriesAMemoryAppendAfterHindsightAcceptsIt(bool $omitOperationId, int $expectedAppends): void
+    #[DataProvider('interruptions')]
+    public function testWorkerRetriesAMemoryAppendAfterHindsightAcceptsIt(bool $killWorker, bool $omitOperationId, int $expectedAppends): void
     {
         $upstream = getenv('LAB_HINDSIGHT_UPSTREAM');
         if ($upstream === false || $upstream === '') {
@@ -44,23 +46,66 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
         ]);
 
         $relayLog = $dir.'/retain-relay.jsonl';
+        $release = $dir.'/release-receipt';
         [$relay, $relayUrl] = self::serveFixture('tests/fixtures/hindsight-relay.php', $dir.'/relay.out', [
             'LAB_HINDSIGHT_UPSTREAM' => $upstream,
             'LAB_HINDSIGHT_BANK' => $bank,
             'LAB_HINDSIGHT_RELAY_LOG' => $relayLog,
             'LAB_HINDSIGHT_OMIT_OPERATION_ID' => $omitOperationId ? '1' : '0',
+            'LAB_HINDSIGHT_RELEASE_RECEIPT' => $killWorker ? $release : '',
         ]);
-        $env = ['LAB_DATABASE' => $database, 'LAB_HINDSIGHT_RELAY' => $relayUrl];
+        $retryAfter = 3;
+        $env = [
+            'LAB_DATABASE' => $database,
+            'LAB_HINDSIGHT_RELAY' => $relayUrl,
+            'LAB_DATABASE_RETRY_AFTER' => (string) $retryAfter,
+        ];
         $worker = ['artisan', 'queue:work', 'database', '--queue=memory', '--once'];
+        $firstWorker = null;
 
         try {
             self::lab(['retain-memory', 'memory', $bank, self::DOCUMENT, self::LINE], $dir.'/dispatch.jsonl', $env);
-            $payload = $queue->query('SELECT payload FROM jobs')->fetchColumn();
-            $this->assertIsString($payload);
+            $initial = $queue->query('SELECT id, payload FROM jobs')->fetch(PDO::FETCH_ASSOC);
+            $this->assertIsArray($initial);
 
-            self::lab($worker, $dir.'/first-worker.jsonl', $env);
+            if ($killWorker) {
+                $firstWorker = self::start($worker, $dir.'/first-worker.jsonl', $dir.'/first-worker.out', $env);
+                $deadline = microtime(true) + 8;
+                while (! is_file($relayLog)) {
+                    if (! proc_get_status($firstWorker)['running'] || microtime(true) >= $deadline) {
+                        throw new RuntimeException("Hindsight did not accept the first request, see {$dir}/relay.out");
+                    }
+                    usleep(20_000);
+                    clearstatcache(true, $relayLog);
+                }
+
+                $reserved = $queue->query('SELECT id, attempts, reserved_at FROM jobs')->fetch(PDO::FETCH_ASSOC);
+                $this->assertIsArray($reserved);
+                $this->assertSame($initial['id'], $reserved['id']);
+                $this->assertSame(1, $reserved['attempts']);
+                $this->assertGreaterThan(0, $reserved['reserved_at']);
+                $this->assertTrue(proc_get_status($firstWorker)['running']);
+                $this->assertTrue(proc_terminate($firstWorker, SIGKILL));
+                $deadline = microtime(true) + 2;
+                while (($state = proc_get_status($firstWorker))['running'] && microtime(true) < $deadline) {
+                    usleep(20_000);
+                }
+                $this->assertTrue($state['signaled']);
+                $this->assertSame(SIGKILL, $state['termsig']);
+                proc_close($firstWorker);
+                $firstWorker = null;
+                touch($release);
+                $this->assertSame($reserved, $queue->query('SELECT id, attempts, reserved_at FROM jobs')->fetch(PDO::FETCH_ASSOC));
+                $this->assertSame([], self::events(EventLog::read($dir.'/first-worker.jsonl'), 'process.exit'));
+
+                while (time() < $reserved['reserved_at'] + $retryAfter) {
+                    usleep(20_000);
+                }
+            } else {
+                self::lab($worker, $dir.'/first-worker.jsonl', $env);
+            }
             $this->assertSame(
-                [['payload' => $payload, 'attempts' => 1]],
+                [['payload' => $initial['payload'], 'attempts' => 1]],
                 $queue->query('SELECT payload, attempts FROM jobs')->fetchAll(PDO::FETCH_ASSOC),
             );
 
@@ -72,6 +117,16 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
             $this->assertSame(self::LINE, $hindsight->getDocument($bank, self::DOCUMENT)['original_text']);
 
             self::lab($worker, $dir.'/retry-worker.jsonl', $env);
+            $retryLog = EventLog::read($dir.'/retry-worker.jsonl');
+            $firstAttempt = self::events(EventLog::read($dir.'/first-worker.jsonl'), 'memory.attempt');
+            $retryAttempt = self::events($retryLog, 'memory.attempt');
+            $this->assertSame([1], array_column($firstAttempt, 'attempt'));
+            $this->assertSame([2], array_column($retryAttempt, 'attempt'));
+            $this->assertNotSame($firstAttempt[0]['pid'], $retryAttempt[0]['pid']);
+            if ($killWorker) {
+                $this->assertSame((string) $initial['id'], $firstAttempt[0]['job_id']);
+                $this->assertSame((string) $initial['id'], $retryAttempt[0]['job_id']);
+            }
             $requests = EventLog::read($relayLog);
             $this->assertSame([true, false], array_column($requests, 'receipt_lost'));
             $workerId = $first[0]['worker_id'];
@@ -92,11 +147,15 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
                 $hindsight->getDocument($bank, self::DOCUMENT)['original_text'],
             );
             $this->assertSame(0, (int) $queue->query('SELECT COUNT(*) FROM jobs')->fetchColumn());
-            $this->assertSame([], self::events(EventLog::read($dir.'/retry-worker.jsonl'), 'exception'));
+            $this->assertSame([], self::events($retryLog, 'exception'));
 
-            $label = $omitOperationId ? 'ID omitted' : 'same ID';
+            $label = $killWorker ? 'SIGKILL' : ($omitOperationId ? 'ID omitted' : 'same ID');
             fwrite(STDERR, "\nmemory-retain ({$label}): 2 HTTP requests, {$expectedAppends} completed retain(s), {$expectedAppends} stored line(s).\n");
         } finally {
+            if ($firstWorker !== null) {
+                proc_terminate($firstWorker, SIGKILL);
+                proc_close($firstWorker);
+            }
             proc_terminate($relay);
             proc_close($relay);
         }
