@@ -2,6 +2,7 @@
 
 namespace Lab;
 
+use Fedoseev\Hindsight\Hindsight;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Foundation\Application as LaravelApplication;
 use Illuminate\Queue\Events\JobDebounced;
@@ -89,6 +90,13 @@ final class Lab
             foreach (['primary', 'backup'] as $provider) {
                 $config->set("ai.providers.{$provider}", ['driver' => 'groq', 'key' => 'lab', 'url' => "{$aiUrl}/{$provider}"]);
             }
+        }
+
+        $hindsightUrl = getenv('LAB_HINDSIGHT_RELAY');
+        if (is_string($hindsightUrl) && preg_match('~^http://127\.0\.0\.1:[1-9][0-9]{0,4}$~D', $hindsightUrl)) {
+            $app->singleton(Hindsight::class, static fn () => new Hindsight($hindsightUrl));
+            $config->set('hindsight.queue.backoff', [0]);
+            $config->set('hindsight.queue.tries', 2);
         }
 
         // LAB_STORAGE gives the processes of one experiment a storage directory of their own:

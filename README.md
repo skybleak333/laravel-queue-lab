@@ -15,11 +15,12 @@ And two about Laravel's own queue, on the database driver:
 - **[Debounce with `maxWait` under steady dispatches.](#experiment-4-debounce-with-maxwait-under-steady-dispatches)** On Laravel 13.37 the job that `maxWait` forces to run is discarded as superseded when the next dispatch comes first. With a dispatch every 0.5 s and `maxWait: 6`, the job didn't run once in 60 s.
 - **[`maxExceptions` with a timeout, when the worker isn't killed.](#experiment-5-maxexceptions-and-a-timeout-without-killing-the-worker)** With `Worker::$killOnTimeout = false`, one timeout counts as two exceptions: a job with `maxExceptions = 2` fails after its first timeout.
 
-And three about AI agents in queued jobs:
+Four more cover side effects in queued AI workloads:
 
 - **[An agent's tool after a provider failover.](#experiment-6-an-agents-tool-after-a-provider-failover)** With the Laravel AI SDK 1.4.0, an agent that has run a tool and then gets a 429 from its primary provider starts over on the backup, and the tool runs a second time. The job succeeds, so the queue shows nothing.
 - **[An invoice outbox through a worker crash and failover.](#experiment-7-an-invoice-outbox-through-a-worker-crash-and-failover)** The first worker queues an invoice email and is killed before acknowledging its job. Another worker retries the same job and the AI SDK switches providers. Three tool calls leave one durable email intent in SQLite.
 - **[An invoice email after a lost provider response.](#experiment-8-an-invoice-email-after-a-lost-provider-response)** The email provider accepts the request and closes the connection early. Two HTTP requests with the same idempotency key recover one provider receipt.
+- **[An agent memory append after a lost Hindsight response.](#experiment-9-an-agent-memory-append-after-a-lost-hindsight-response)** The Laravel worker resends the same operation ID. Hindsight stores the line once. The same exercise with the ID omitted stores it twice.
 
 ## Experiment 1: a job that outlives RabbitMQ's acknowledgement timeout
 
@@ -320,9 +321,43 @@ The test observes **two HTTP requests and one accepted message**. It checks the 
 vendor/bin/phpunit tests/InvoiceDeliveryTest.php
 ```
 
+## Experiment 9: an agent memory append after a lost Hindsight response
+
+A Laravel database worker runs the `RetainMemory` job from `hindsight-php`. Hindsight accepts an async append and the loopback relay cuts the response short. The job goes back to the queue with its original payload. A second worker sends the same `operation_id`. In the control run the relay removes that ID from both requests, leaving the job and document unchanged. [Test](tests/MemoryRetainRetryTest.php) · [Relay](tests/fixtures/hindsight-relay.php) · [Hindsight retry contract](https://hindsight.vectorize.io/developer/api/retain#safe-retries-with-operation_id)
+
+| What Hindsight received | HTTP requests | Completed retain batches | Copies in the document |
+| --- | ---: | ---: | ---: |
+| The same operation ID twice | 2 | 1 | 1 |
+| No operation ID on either request | 2 | 2 | 2 |
+
+Measured with PHP 8.4.26, Laravel 13.37.0, `hindsight-php` 0.18.0 and Hindsight 1.3.0. The test waits for each accepted operation to complete and reads the stored document. It uses append mode because the saved text then exposes a repeat write directly. A fresh dispatch generates a new operation ID.
+
+Run a disposable Hindsight 1.3.0 instance in one terminal. This setup uses embedded PostgreSQL and local ONNX embeddings. The first launch may need to download the model and database binaries. [Hindsight installation](https://hindsight.vectorize.io/developer/installation)
+
+```bash
+scratch="$(mktemp -d)"
+python3.12 -m venv "$scratch/venv"
+"$scratch/venv/bin/pip" install 'hindsight-api-slim[local-onnx,embedded-db]==1.3.0'
+PG0_HOME="$scratch/pg0" PG0_INSTALLATION_DIR="$scratch/pg-install" \
+HINDSIGHT_API_DATABASE_URL=pg0://queue-lab \
+HINDSIGHT_API_LLM_PROVIDER=none HINDSIGHT_API_EMBEDDINGS_PROVIDER=onnx \
+HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER=text HINDSIGHT_API_RERANKER_PROVIDER=rrf \
+HINDSIGHT_API_HOST=127.0.0.1 HINDSIGHT_API_PORT=38491 \
+"$scratch/venv/bin/hindsight-api"
+```
+
+Once the server is listening, run the test from this repository in another terminal.
+
+```bash
+LAB_HINDSIGHT_UPSTREAM=http://127.0.0.1:38491 \
+  vendor/bin/phpunit tests/MemoryRetainRetryTest.php
+```
+
+The test creates two fresh banks with synthetic data and leaves them in the disposable database for inspection. It accepts an unauthenticated IPv4 loopback URL and is skipped when `LAB_HINDSIGHT_UPSTREAM` is unset.
+
 ## Run it
 
-Requirements: PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, Composer and Docker. Experiments 4–8 need no broker. Run them with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php`.
+Requirements include PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, plus Composer. Experiments 1–3 use RabbitMQ in Docker. Experiments 4–8 run with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php`. Experiment 9 uses the separate Hindsight instance shown above.
 
 ```bash
 docker compose up -d --wait   # RabbitMQ on 127.0.0.1:5672
