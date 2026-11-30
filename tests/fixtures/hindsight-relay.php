@@ -45,7 +45,7 @@ if (! is_string($body) || $status < 200 || $status >= 300) {
 
 $receipt = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
 $log = getenv('LAB_HINDSIGHT_RELAY_LOG');
-$loseReceipt = ! is_file($log);
+$loseReceipt = getenv('LAB_HINDSIGHT_KEEP_RECEIPTS') !== '1' && ! is_file($log);
 file_put_contents($log, json_encode([
     'worker_id' => $workerId,
     'forwarded_id' => $request['operation_id'] ?? null,

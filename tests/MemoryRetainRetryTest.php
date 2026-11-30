@@ -3,6 +3,7 @@
 namespace Lab\Tests;
 
 use Fedoseev\Hindsight\Hindsight;
+use Illuminate\Support\Str;
 use Lab\EventLog;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -27,23 +28,13 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
     #[DataProvider('interruptions')]
     public function testWorkerRetriesAMemoryAppendAfterHindsightAcceptsIt(bool $killWorker, bool $omitOperationId, int $expectedAppends): void
     {
-        $upstream = getenv('LAB_HINDSIGHT_UPSTREAM');
-        if ($upstream === false || $upstream === '') {
-            $this->markTestSkipped('Set LAB_HINDSIGHT_UPSTREAM to a disposable local Hindsight 1.3 server.');
-        }
-        $this->assertMatchesRegularExpression('~^http://127\.0\.0\.1:[1-9][0-9]{0,4}$~D', $upstream);
-
+        $upstream = $this->hindsightUpstream();
         $bank = 'queue-lab-retry-'.bin2hex(random_bytes(8));
         $dir = self::logDirectory($bank);
         $database = self::sqliteQueue($dir);
         $queue = new PDO('sqlite:'.$database);
         $hindsight = new Hindsight($upstream, timeout: 5);
-        $hindsight->createBank($bank);
-        $hindsight->updateBankConfig($bank, [
-            'retain_extraction_mode' => 'verbatim',
-            'store_document_text' => true,
-            'enable_observations' => false,
-        ]);
+        self::createLogBank($hindsight, $bank);
 
         $relayLog = $dir.'/retain-relay.jsonl';
         $release = $dir.'/release-receipt';
@@ -53,6 +44,7 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
             'LAB_HINDSIGHT_RELAY_LOG' => $relayLog,
             'LAB_HINDSIGHT_OMIT_OPERATION_ID' => $omitOperationId ? '1' : '0',
             'LAB_HINDSIGHT_RELEASE_RECEIPT' => $killWorker ? $release : '',
+            'LAB_HINDSIGHT_KEEP_RECEIPTS' => '0',
         ]);
         $retryAfter = 3;
         $env = [
@@ -135,17 +127,7 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
             $expectedId = $omitOperationId ? null : $workerId;
             $this->assertSame([$expectedId, $expectedId], array_column($requests, 'forwarded_id'));
             $this->assertIsString($requests[1]['accepted_id']);
-            $acceptedIds = array_unique(array_column($requests, 'accepted_id'));
-            $this->assertCount($expectedAppends, $acceptedIds);
-            $hindsight->waitForOperation($bank, $requests[1]['accepted_id'], timeout: 25);
-
-            $operations = $hindsight->listOperations($bank, status: 'completed')['operations'];
-            $batches = array_filter($operations, static fn (array $operation): bool => $operation['operation_type'] === 'batch_retain');
-            $this->assertEqualsCanonicalizing($acceptedIds, array_column($batches, 'operation_id'));
-            $this->assertSame(
-                implode("\n", array_fill(0, $expectedAppends, self::LINE)),
-                $hindsight->getDocument($bank, self::DOCUMENT)['original_text'],
-            );
+            $this->assertStoredAppends($hindsight, $bank, $requests, $expectedAppends);
             $this->assertSame(0, (int) $queue->query('SELECT COUNT(*) FROM jobs')->fetchColumn());
             $this->assertSame([], self::events($retryLog, 'exception'));
 
@@ -159,5 +141,118 @@ final class MemoryRetainRetryTest extends ExperimentTestCase
             proc_terminate($relay);
             proc_close($relay);
         }
+    }
+
+    /** @return array<string, array{bool, int}> */
+    public static function duplicateDispatches(): array
+    {
+        return [
+            'fresh UUID for each job' => [false, 2],
+            'one stored event UUID for both jobs' => [true, 1],
+        ];
+    }
+
+    #[DataProvider('duplicateDispatches')]
+    public function testTwoIndependentJobsCanShareOneRetainOperation(bool $shareOperationId, int $expectedAppends): void
+    {
+        $upstream = $this->hindsightUpstream();
+        $bank = 'queue-lab-duplicate-'.bin2hex(random_bytes(8));
+        $dir = self::logDirectory($bank);
+        $database = self::sqliteQueue($dir);
+        $queue = new PDO('sqlite:'.$database);
+        $hindsight = new Hindsight($upstream, timeout: 5);
+        self::createLogBank($hindsight, $bank);
+
+        $relayLog = $dir.'/retain-relay.jsonl';
+        [$relay, $relayUrl] = self::serveFixture('tests/fixtures/hindsight-relay.php', $dir.'/relay.out', [
+            'LAB_HINDSIGHT_UPSTREAM' => $upstream,
+            'LAB_HINDSIGHT_BANK' => $bank,
+            'LAB_HINDSIGHT_RELAY_LOG' => $relayLog,
+            'LAB_HINDSIGHT_OMIT_OPERATION_ID' => '0',
+            'LAB_HINDSIGHT_KEEP_RECEIPTS' => '1',
+        ]);
+        $env = ['LAB_DATABASE' => $database, 'LAB_HINDSIGHT_RELAY' => $relayUrl];
+        $dispatch = ['retain-memory', 'memory', $bank, self::DOCUMENT, self::LINE];
+        $operationId = $shareOperationId ? (string) Str::uuid() : null;
+        if ($operationId !== null) {
+            $dispatch[] = $operationId;
+        }
+
+        try {
+            self::lab($dispatch, $dir.'/first-dispatch.jsonl', $env);
+            self::lab($dispatch, $dir.'/second-dispatch.jsonl', $env);
+            $jobs = $queue->query('SELECT id FROM jobs ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+            $this->assertCount(2, $jobs);
+            $this->assertNotSame($jobs[0], $jobs[1]);
+
+            $pids = [];
+            foreach ($jobs as $jobId) {
+                $log = $dir.'/worker-'.$jobId.'.jsonl';
+                self::lab(['artisan', 'queue:work', 'database', '--queue=memory', '--once'], $log, $env);
+                $events = EventLog::read($log);
+                $attempts = self::events($events, 'memory.attempt');
+                $this->assertSame([(string) $jobId], array_column($attempts, 'job_id'));
+                $this->assertSame([1], array_column($attempts, 'attempt'));
+                $this->assertSame([], self::events($events, 'exception'));
+                $pids[] = $attempts[0]['pid'];
+            }
+            $this->assertNotSame($pids[0], $pids[1]);
+
+            $requests = EventLog::read($relayLog);
+            $this->assertSame([false, false], array_column($requests, 'receipt_lost'));
+            $ids = array_column($requests, 'forwarded_id');
+            $this->assertCount($expectedAppends, array_unique($ids));
+            $this->assertSame(array_column($requests, 'worker_id'), $ids);
+            if ($operationId !== null) {
+                $this->assertSame([$operationId, $operationId], $ids);
+            }
+            $this->assertStoredAppends($hindsight, $bank, $requests, $expectedAppends);
+            $this->assertSame(0, (int) $queue->query('SELECT COUNT(*) FROM jobs')->fetchColumn());
+
+            $label = $operationId === null ? 'fresh IDs' : 'shared event ID';
+            fwrite(STDERR, "\nduplicate-dispatch ({$label}): 2 jobs, 2 HTTP requests, {$expectedAppends} completed retain(s), {$expectedAppends} stored line(s).\n");
+        } finally {
+            proc_terminate($relay);
+            proc_close($relay);
+        }
+    }
+
+    private function hindsightUpstream(): string
+    {
+        $upstream = getenv('LAB_HINDSIGHT_UPSTREAM');
+        if ($upstream === false || $upstream === '') {
+            $this->markTestSkipped('Set LAB_HINDSIGHT_UPSTREAM to a disposable local Hindsight 1.3 server.');
+        }
+        $this->assertMatchesRegularExpression('~^http://127\.0\.0\.1:[1-9][0-9]{0,4}$~D', $upstream);
+
+        return $upstream;
+    }
+
+    private static function createLogBank(Hindsight $hindsight, string $bank): void
+    {
+        $hindsight->createBank($bank);
+        $hindsight->updateBankConfig($bank, [
+            'retain_extraction_mode' => 'verbatim',
+            'store_document_text' => true,
+            'enable_observations' => false,
+        ]);
+    }
+
+    /** @param list<array<string, mixed>> $requests */
+    private function assertStoredAppends(Hindsight $hindsight, string $bank, array $requests, int $expectedAppends): void
+    {
+        $acceptedIds = array_unique(array_column($requests, 'accepted_id'));
+        $this->assertCount($expectedAppends, $acceptedIds);
+        foreach ($acceptedIds as $operationId) {
+            $this->assertIsString($operationId);
+            $hindsight->waitForOperation($bank, $operationId, timeout: 25);
+        }
+        $operations = $hindsight->listOperations($bank, status: 'completed')['operations'];
+        $batches = array_filter($operations, static fn (array $operation): bool => $operation['operation_type'] === 'batch_retain');
+        $this->assertEqualsCanonicalizing($acceptedIds, array_column($batches, 'operation_id'));
+        $this->assertSame(
+            implode("\n", array_fill(0, $expectedAppends, self::LINE)),
+            $hindsight->getDocument($bank, self::DOCUMENT)['original_text'],
+        );
     }
 }

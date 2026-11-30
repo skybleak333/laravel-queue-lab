@@ -18,7 +18,7 @@ use Throwable;
  * bin/lab max-exceptions <queue>  dispatch MaxExceptionsJob "timeout" and "throw" to the database queue
  * bin/lab agent-failover <queue> [invoice-id]  use the invoice outbox when an ID is supplied
  * bin/lab deliver-invoice <queue> <invoice-id>  dispatch the outbox delivery job
- * bin/lab retain-memory <queue> <bank-id> <document-id> <line>  dispatch an async memory append
+ * bin/lab retain-memory <queue> <bank-id> <document-id> <line> [operation-id]  dispatch an async memory append
  */
 final class Cli
 {
@@ -72,16 +72,19 @@ final class Cli
         }
 
         if (($argv[1] ?? '') === 'retain-memory') {
-            if (count($argv) !== 6 || in_array('', array_map('trim', array_slice($argv, 2)), true)
+            if (! in_array(count($argv), [6, 7], true) || in_array('', array_map('trim', array_slice($argv, 2)), true)
                 || ! $app->bound(Hindsight::class)) {
                 fwrite(STDERR, "Provide a queue, bank ID, document ID, line and LAB_HINDSIGHT_RELAY.\n");
 
                 return 2;
             }
 
-            RetainMemory::dispatch($argv[3], $argv[5], documentId: $argv[4], updateMode: 'append')
+            $pending = RetainMemory::dispatch($argv[3], $argv[5], documentId: $argv[4], updateMode: 'append')
                 ->onConnection('database')
                 ->onQueue($argv[2]);
+            if (isset($argv[6])) {
+                $pending->getJob()->operationId = $argv[6];
+            }
 
             return 0;
         }
@@ -133,7 +136,7 @@ final class Cli
                 return $status;
 
             default:
-                fwrite(STDERR, "usage: bin/lab push <queue> <job>... | size <queue> | artisan <command> ... | debounce <seconds> <ms> | max-exceptions <queue> | agent-failover <queue> [invoice-id] | deliver-invoice <queue> <invoice-id> | retain-memory <queue> <bank-id> <document-id> <line>\n");
+                fwrite(STDERR, "usage: bin/lab push <queue> <job>... | size <queue> | artisan <command> ... | debounce <seconds> <ms> | max-exceptions <queue> | agent-failover <queue> [invoice-id] | deliver-invoice <queue> <invoice-id> | retain-memory <queue> <bank-id> <document-id> <line> [operation-id]\n");
 
                 return 2;
         }

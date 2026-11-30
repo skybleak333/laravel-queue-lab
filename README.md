@@ -15,12 +15,13 @@ And two about Laravel's own queue, on the database driver:
 - **[Debounce with `maxWait` under steady dispatches.](#experiment-4-debounce-with-maxwait-under-steady-dispatches)** On Laravel 13.37 the job that `maxWait` forces to run is discarded as superseded when the next dispatch comes first. With a dispatch every 0.5 s and `maxWait: 6`, the job didn't run once in 60 s.
 - **[`maxExceptions` with a timeout, when the worker isn't killed.](#experiment-5-maxexceptions-and-a-timeout-without-killing-the-worker)** With `Worker::$killOnTimeout = false`, one timeout counts as two exceptions: a job with `maxExceptions = 2` fails after its first timeout.
 
-Four more cover side effects in queued AI workloads:
+Five more cover side effects in queued AI workloads:
 
 - **[An agent's tool after a provider failover.](#experiment-6-an-agents-tool-after-a-provider-failover)** With the Laravel AI SDK 1.4.0, an agent that has run a tool and then gets a 429 from its primary provider starts over on the backup, and the tool runs a second time. The job succeeds, so the queue shows nothing.
 - **[An invoice outbox through a worker crash and failover.](#experiment-7-an-invoice-outbox-through-a-worker-crash-and-failover)** The first worker queues an invoice email and is killed before acknowledging its job. Another worker retries the same job and the AI SDK switches providers. Three tool calls leave one durable email intent in SQLite.
 - **[An invoice email after a lost provider response.](#experiment-8-an-invoice-email-after-a-lost-provider-response)** The email provider accepts the request and closes the connection early. Two HTTP requests with the same idempotency key recover one provider receipt.
 - **[An agent memory append after a lost Hindsight response.](#experiment-9-an-agent-memory-append-after-a-lost-hindsight-response)** Hindsight stores the line once when Laravel resends the same operation ID, including after the first worker is killed. The control with the ID omitted stores it twice.
+- **[Two jobs for one memory event.](#experiment-10-two-jobs-for-one-memory-event)** Two independently dispatched jobs finish on their first attempts. A stored event UUID makes both requests resolve to one retain operation.
 
 ## Experiment 1: a job that outlives RabbitMQ's acknowledgement timeout
 
@@ -353,14 +354,32 @@ Once the server is listening, run the test from this repository in another termi
 
 ```bash
 LAB_HINDSIGHT_UPSTREAM=http://127.0.0.1:38491 \
-  vendor/bin/phpunit tests/MemoryRetainRetryTest.php
+  vendor/bin/phpunit tests/MemoryRetainRetryTest.php --filter testWorkerRetriesAMemoryAppendAfterHindsightAcceptsIt
 ```
 
 The test creates three fresh banks with synthetic data and leaves them in the disposable database for inspection. It accepts an unauthenticated IPv4 loopback URL and is skipped when `LAB_HINDSIGHT_UPSTREAM` is unset. The Hindsight memory retries job in the experiments workflow starts that server for CI. [Workflow](.github/workflows/experiments.yml)
 
+## Experiment 10: two jobs for one memory event
+
+Two independent dispatches create two SQLite queue rows for the same event. A different Laravel worker handles each row on its first attempt and receives a complete Hindsight response. The test checks both HTTP requests, the completed retain operations and the stored document.
+
+| Operation IDs sent by the two jobs | Completed retain batches | Copies in the document |
+| --- | ---: | ---: |
+| Fresh UUID per job | 2 | 2 |
+| Same stored event UUID | 1 | 1 |
+
+Generate and persist a UUID with the event before it is sent to a listener. Pass that UUID to every dispatch for the same retain. The lab's `retain-memory` command takes it as an optional final argument. [Test](tests/MemoryRetainRetryTest.php) · [Hindsight retry contract](https://hindsight.vectorize.io/developer/api/retain#safe-retries-with-operation_id)
+
+Use the same disposable Hindsight server as in experiment 9. The test creates two banks with synthetic data.
+
+```bash
+LAB_HINDSIGHT_UPSTREAM=http://127.0.0.1:38491 \
+  vendor/bin/phpunit tests/MemoryRetainRetryTest.php --filter testTwoIndependentJobsCanShareOneRetainOperation
+```
+
 ## Run it
 
-Requirements include PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, plus Composer. Experiments 1–3 use RabbitMQ in Docker. Experiments 4–8 run with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php`. Experiment 9 uses the separate Hindsight instance shown above.
+Requirements include PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, plus Composer. Experiments 1–3 use RabbitMQ in Docker. Experiments 4–8 run with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php`. Experiments 9 and 10 use the disposable Hindsight instance shown above.
 
 ```bash
 docker compose up -d --wait   # RabbitMQ on 127.0.0.1:5672
