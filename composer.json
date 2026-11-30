@@ -16,7 +16,7 @@
         "vladimir-yuldashev/laravel-queue-rabbitmq": "dev-fix/consumer-worker-api"
     },
     "require-dev": {
-        "fedoseev/hindsight-php": "^0.18",
+        "fedoseev/hindsight-php": "^0.18 || ^0.19",
         "phpunit/phpunit": "^11.5 || ^12.0"
     },
     "repositories": [
