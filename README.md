@@ -2,7 +2,7 @@
 
 [![experiments](https://github.com/skybleak333/laravel-queue-lab/actions/workflows/experiments.yml/badge.svg)](https://github.com/skybleak333/laravel-queue-lab/actions/workflows/experiments.yml)
 
-Reproducible experiments with Laravel queue workers, mostly against a real message broker. Each experiment is a PHPUnit test that starts real workers, records what they do and checks the result, so you can rerun it on your own versions. CI reruns them every week.
+Reproducible experiments with Laravel workers and AI agents. The PHPUnit tests run real Laravel processes, record what they do and check the result so you can reproduce it on your own versions. CI reruns them every week.
 
 What the experiments found, with `queue:work` and `rabbitmq:consume` from [vyuldashev/laravel-queue-rabbitmq](https://github.com/vyuldashev/laravel-queue-rabbitmq):
 
@@ -15,13 +15,14 @@ And two about Laravel's own queue, on the database driver:
 - **[Debounce with `maxWait` under steady dispatches.](#experiment-4-debounce-with-maxwait-under-steady-dispatches)** On Laravel 13.37 the job that `maxWait` forces to run is discarded as superseded when the next dispatch comes first. With a dispatch every 0.5 s and `maxWait: 6`, the job didn't run once in 60 s.
 - **[`maxExceptions` with a timeout, when the worker isn't killed.](#experiment-5-maxexceptions-and-a-timeout-without-killing-the-worker)** With `Worker::$killOnTimeout = false`, one timeout counts as two exceptions: a job with `maxExceptions = 2` fails after its first timeout.
 
-Five more cover side effects in queued AI workloads:
+Six more cover side effects in AI workloads:
 
 - **[An agent's tool after a provider failover.](#experiment-6-an-agents-tool-after-a-provider-failover)** With the Laravel AI SDK 1.4.0, an agent that has run a tool and then gets a 429 from its primary provider starts over on the backup, and the tool runs a second time. The job succeeds, so the queue shows nothing.
 - **[An invoice outbox through a worker crash and failover.](#experiment-7-an-invoice-outbox-through-a-worker-crash-and-failover)** The first worker queues an invoice email and is killed before acknowledging its job. Another worker retries the same job and the AI SDK switches providers. Three tool calls leave one durable email intent in SQLite.
 - **[An invoice email after a lost provider response.](#experiment-8-an-invoice-email-after-a-lost-provider-response)** The email provider accepts the request and closes the connection early. Two HTTP requests with the same idempotency key recover one provider receipt.
 - **[An agent memory append after a lost Hindsight response.](#experiment-9-an-agent-memory-append-after-a-lost-hindsight-response)** Hindsight stores the line once when Laravel resends the same operation ID, including after the first worker is killed. The control with the ID omitted stores it twice.
 - **[Two jobs for one memory event.](#experiment-10-two-jobs-for-one-memory-event)** Two independently dispatched jobs finish on their first attempts. A stored event UUID makes both requests resolve to one retain operation.
+- **[Two requests for one tool approval.](#experiment-11-two-requests-for-one-tool-approval)** Concurrent Laravel AI resumes execute the same approved tool twice. A shared conversation lock prevents overlap, and a stored operation key lets a retry recover the existing receipt after a process dies.
 
 ## Experiment 1: a job that outlives RabbitMQ's acknowledgement timeout
 
@@ -377,9 +378,28 @@ LAB_HINDSIGHT_UPSTREAM=http://127.0.0.1:38491 \
   vendor/bin/phpunit tests/MemoryRetainRetryTest.php --filter testTwoIndependentJobsCanShareOneRetainOperation
 ```
 
+## Experiment 11: two requests for one tool approval
+
+Laravel AI pauses an agent when its tool needs approval. Two PHP processes then resume the same stored SQLite conversation with the same explicit tool-call ID. The first process commits a synthetic receipt and waits inside the tool, before Laravel AI can save the tool result. The model's HTTP responses are faked, while the tool and conversation store run normally. [Laravel AI issue #1176](https://github.com/laravel/ai/issues/1176) · [Test](tests/ApprovalResumeTest.php)
+
+| Scenario | What the caller sees | Receipts in SQLite |
+| --- | --- | ---: |
+| Two overlapping resumes | The second completes. The first is rejected after writing its receipt. | 2 |
+| Two resumes with a shared conversation lock | The second reports that a resume is in progress. The first completes. | 1 |
+| Process killed after writing the receipt | The conversation is still paused. Retrying executes the tool and saves receipt 2. | 2 |
+| Same crash with a stable operation key | The tool returns the original receipt on retry. The conversation saves receipt 1. | 1 |
+
+The lock covers the whole resume, including loading the conversation and saving its result. All callers need to use the same cache and lock key, with a lease that covers the execution time. After process death, the tested tool uses an application-owned operation key and an atomic unique insert to recover the committed receipt. The approval ID identifies the pending call. The operation key identifies the side effect. [Fixture](tests/fixtures/approval-resume.php) · [Laravel atomic locks](https://laravel.com/framework/docs/13.x/cache#atomic-locks)
+
+Run the four scenarios with SQLite and the file cache. The crash cases kill only the synthetic PHP process created by the test. Measured with Laravel AI 1.4.0, Laravel 13.37.0 and PHP 8.4.26. The test uses `prompt()`.
+
+```bash
+vendor/bin/phpunit tests/ApprovalResumeTest.php
+```
+
 ## Run it
 
-Requirements include PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, plus Composer. Experiments 1–3 use RabbitMQ in Docker. Experiments 4–8 run with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php`. Experiments 9 and 10 use the disposable Hindsight instance shown above.
+Requirements include PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, plus Composer. Experiments 1–3 use RabbitMQ in Docker. Experiments 4–8 and 11 run with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php tests/ApprovalResumeTest.php`. Experiments 9 and 10 use the disposable Hindsight instance shown above.
 
 ```bash
 docker compose up -d --wait   # RabbitMQ on 127.0.0.1:5672
