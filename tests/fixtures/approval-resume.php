@@ -3,6 +3,7 @@
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -56,6 +57,7 @@ final class AppendApprovalReceipt implements Approvable, Tool
 
     public function handle(Request $request): string
     {
+        DB::table('approval_attempts')->insert(['request' => $this->request, 'pid' => getmypid()]);
         $ledger = DB::table('approval_receipts');
         $receipt = ['request' => $this->request, 'pid' => getmypid(), 'operation' => $this->operation];
 
@@ -90,9 +92,12 @@ final class AppendApprovalReceipt implements Approvable, Tool
     }
 }
 
-[, $directory, $request, $mode] = $argv;
+[, $directory, $request, $mode, $elapsedSeconds] = $argv;
 $database = $directory.'/approval.sqlite';
 $model = 'openai/gpt-oss-20b';
+
+// Each process reads the same simulated clock unless the test advances a retry.
+Carbon::setTestNow(Carbon::parse('2026-11-23T12:00:00Z')->addSeconds((int) $elapsedSeconds));
 
 putenv('LAB_DATABASE='.$database);
 putenv('LAB_STORAGE='.$directory.'/storage');
@@ -127,7 +132,7 @@ Http::fake(['http://127.0.0.1:1/primary/chat/completions' => function (HttpReque
 }]);
 
 $participant = (object) ['id' => 1];
-$operation = $mode === 'idempotent' ? 'send-invoice-1042' : null;
+$operation = in_array($mode, ['idempotent', 'locked-idempotent'], true) ? 'send-invoice-1042' : null;
 $agent = new ApprovalAgent(new AppendApprovalReceipt($directory, $request, $operation));
 
 if ($request === 'seed') {
@@ -140,6 +145,11 @@ if ($request === 'seed') {
         $table->integer('pid');
         $table->string('operation')->nullable()->unique();
     });
+    Schema::create('approval_attempts', function (Blueprint $table): void {
+        $table->id();
+        $table->string('request');
+        $table->integer('pid');
+    });
 
     $paused = $agent->forUser($participant)->prompt('Record a receipt.', provider: 'primary', model: $model);
     echo json_encode([
@@ -150,12 +160,12 @@ if ($request === 'seed') {
     exit;
 }
 
-[, , , , $conversation, $call] = $argv;
+[, , , , , $conversation, $call] = $argv;
 $resume = fn () => $agent->continue($conversation, as: $participant)
     ->prompt(Decisions::from([$call => true]), provider: 'primary', model: $model);
 
 try {
-    $response = $mode === 'locked'
+    $response = in_array($mode, ['locked', 'locked-idempotent'], true)
         ? Cache::lock('approval:'.$conversation, 30)->get($resume)
         : $resume();
 

@@ -382,16 +382,19 @@ LAB_HINDSIGHT_UPSTREAM=http://127.0.0.1:38491 \
 
 Laravel AI pauses an agent when its tool needs approval. Two PHP processes then resume the same stored SQLite conversation with the same explicit tool-call ID. The first process commits a synthetic receipt and waits inside the tool, before Laravel AI can save the tool result. The model's HTTP responses are faked, while the tool and conversation store run normally. [Laravel AI issue #1176](https://github.com/laravel/ai/issues/1176) · [Test](tests/ApprovalResumeTest.php)
 
-| Scenario | What the caller sees | Receipts in SQLite |
-| --- | --- | ---: |
-| Two overlapping resumes | The second completes. The first is rejected after writing its receipt. | 2 |
-| Two resumes with a shared conversation lock | The second reports that a resume is in progress. The first completes. | 1 |
-| Process killed after writing the receipt | The conversation is still paused. Retrying executes the tool and saves receipt 2. | 2 |
-| Same crash with a stable operation key | The tool returns the original receipt on retry. The conversation saves receipt 1. | 1 |
+| Scenario | What the caller sees | Tool runs | Receipts in SQLite |
+| --- | --- | ---: | ---: |
+| Two overlapping resumes | The second completes. The first is rejected after writing its receipt. | 2 | 2 |
+| Second resume before the lock expires | The second reports that a resume is in progress. The first completes. | 1 | 1 |
+| Lock expires while the first tool is still running | The second completes. The first is rejected after writing its receipt. | 2 | 2 |
+| Same expiry with a stable operation key | The second completes with the original receipt. | 2 | 1 |
+| Process killed after writing the receipt | The conversation is still paused. Retrying saves receipt 2. | 2 | 2 |
+| Same crash with a stable operation key | Retrying saves the original receipt. | 2 | 1 |
+| Same crash with a lock and stable operation key | The retry at 29 seconds reports busy. The retry at 30 seconds saves the original receipt. | 2 | 1 |
 
-The lock covers the whole resume, including loading the conversation and saving its result. All callers need to use the same cache and lock key, with a lease that covers the execution time. After process death, the tested tool uses an application-owned operation key and an atomic unique insert to recover the committed receipt. The approval ID identifies the pending call. The operation key identifies the side effect. [Fixture](tests/fixtures/approval-resume.php) · [Laravel atomic locks](https://laravel.com/framework/docs/13.x/cache#atomic-locks)
+The lock covers the whole resume, including loading the conversation and saving its result. Every caller uses the same cache and lock key. The lease must cover the operation or be renewed while the owner is still working. In this fixture the lease lasts 30 seconds. After expiry, the tool can be entered again. The approval ID identifies the pending call. The application-owned operation key identifies the side effect, and an atomic unique insert recovers the committed receipt when the tool runs twice. [Fixture](tests/fixtures/approval-resume.php) · [Laravel atomic locks](https://laravel.com/framework/docs/13.x/cache#atomic-locks)
 
-Run the four scenarios with SQLite and the file cache. The crash cases kill only the synthetic PHP process created by the test. Measured with Laravel AI 1.4.0, Laravel 13.37.0 and PHP 8.4.26. The test uses `prompt()`.
+Run the seven scenarios with SQLite and the file cache. The test changes the cache clock in the second PHP process to cross the lease expiry without waiting 30 seconds. In the crash scenarios it kills only the synthetic PHP process it started. Measured with Laravel AI 1.4.0, Laravel 13.37.0 and PHP 8.4.26. The test uses `prompt()`.
 
 ```bash
 vendor/bin/phpunit tests/ApprovalResumeTest.php
