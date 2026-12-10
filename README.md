@@ -15,7 +15,7 @@ And two about Laravel's own queue, on the database driver:
 - **[Debounce with `maxWait` under steady dispatches.](#experiment-4-debounce-with-maxwait-under-steady-dispatches)** On Laravel 13.37 the job that `maxWait` forces to run is discarded as superseded when the next dispatch comes first. With a dispatch every 0.5 s and `maxWait: 6`, the job didn't run once in 60 s.
 - **[`maxExceptions` with a timeout, when the worker isn't killed.](#experiment-5-maxexceptions-and-a-timeout-without-killing-the-worker)** With `Worker::$killOnTimeout = false`, one timeout counts as two exceptions: a job with `maxExceptions = 2` fails after its first timeout.
 
-Six more cover side effects in AI workloads:
+Seven more cover side effects and resource lifetime in AI workloads:
 
 - **[An agent's tool after a provider failover.](#experiment-6-an-agents-tool-after-a-provider-failover)** With the Laravel AI SDK 1.4.0, an agent that has run a tool and then gets a 429 from its primary provider starts over on the backup, and the tool runs a second time. The job succeeds, so the queue shows nothing.
 - **[An invoice outbox through a worker crash and failover.](#experiment-7-an-invoice-outbox-through-a-worker-crash-and-failover)** The first worker queues an invoice email and is killed before acknowledging its job. Another worker retries the same job and the AI SDK switches providers. Three tool calls leave one durable email intent in SQLite.
@@ -23,6 +23,7 @@ Six more cover side effects in AI workloads:
 - **[An agent memory append after a lost Hindsight response.](#experiment-9-an-agent-memory-append-after-a-lost-hindsight-response)** Hindsight stores the line once when Laravel resends the same operation ID, including after the first worker is killed. The control with the ID omitted stores it twice.
 - **[Two jobs for one memory event.](#experiment-10-two-jobs-for-one-memory-event)** Two independently dispatched jobs finish on their first attempts. A stored event UUID makes both requests resolve to one retain operation.
 - **[Two requests for one tool approval.](#experiment-11-two-requests-for-one-tool-approval)** Concurrent Laravel AI resumes execute the same approved tool twice. A shared conversation lock prevents overlap, and a stored operation key lets a retry recover the existing receipt after a process dies.
+- **[A long-lived uploader keeps request history.](#experiment-12-a-long-lived-uploader-keeps-request-history)** With 64 file descriptors available, hindsight-php 0.19.1 runs out before 100 uploads finish. Version 0.19.2 finishes all 100 and closes its input files even while the HTTP history stays in memory.
 
 ## Experiment 1: a job that outlives RabbitMQ's acknowledgement timeout
 
@@ -400,9 +401,23 @@ Run the seven scenarios with SQLite and the file cache. The test changes the cac
 vendor/bin/phpunit tests/ApprovalResumeTest.php
 ```
 
+## Experiment 12: a long-lived uploader keeps request history
+
+Guzzle's request history keeps each multipart request alive. In hindsight-php 0.19.1 that also keeps its input file open after the upload has finished. The lab sends synthetic files to a real loopback PHP HTTP receiver and gives the uploader a limit of 64 file descriptors. Every successful upload is checked by size and SHA-256. [Runner and setup](experiments/upload-resources/) · [SDK fix](https://github.com/skybleak333/hindsight-php/releases/tag/v0.19.2)
+
+| Scenario | 0.19.1 | 0.19.2 |
+| --- | --- | --- |
+| 100 uploads, history kept | 54 completed, 55 input files left open | 100 completed, none left open |
+| 100 uploads, history discarded | 100 completed, none left open | 100 completed, none left open |
+| 64 MiB file, PHP memory limit 32 MiB | Completed, 6 MiB peak PHP memory, one input file left open | Completed, 6 MiB peak PHP memory, none left open |
+
+These numbers are from PHP 8.4.26 with Guzzle 7.16.1. The exact exhaustion point can differ. Both versions already stream large files; the fix closes SDK-owned files after the call. The receiver verifies HTTP bytes, not Hindsight indexing. The standalone experiment needs no Laravel, broker, Hindsight server or API key. CI runs it against the two pinned SDK releases on PHP 8.2–8.5 and saves the JSON measurements.
+
 ## Run it
 
 Requirements include PHP 8.3+ with `curl`, `pcntl`, `sockets` and `pdo_sqlite`, plus Composer. Experiments 1–3 use RabbitMQ in Docker. Experiments 4–8 and 11 run with `vendor/bin/phpunit tests/DebounceMaxWaitTest.php tests/MaxExceptionsTimeoutTest.php tests/AgentFailoverTest.php tests/InvoiceDeliveryTest.php tests/ApprovalResumeTest.php`. Experiments 9 and 10 use the disposable Hindsight instance shown above.
+
+Experiment 12 has its own [two dependency projects and Python runner](experiments/upload-resources/README.md); it can run independently with PHP 8.2+.
 
 ```bash
 docker compose up -d --wait   # RabbitMQ on 127.0.0.1:5672

@@ -1,0 +1,14 @@
+{
+    "name": "skybleak333/upload-resource-fixed",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "fedoseev/hindsight-php": "0.19.2"
+    },
+    "repositories": [
+        {
+            "type": "git",
+            "url": "https://github.com/skybleak333/hindsight-php.git"
+        }
+    ]
+}

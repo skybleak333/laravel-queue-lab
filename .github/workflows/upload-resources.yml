@@ -1,0 +1,46 @@
+name: upload resources
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+jobs:
+  compare:
+    name: Upload resources (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl
+          coverage: none
+
+      - name: Install the two pinned SDK releases
+        run: |
+          composer --working-dir=experiments/upload-resources/baseline update --prefer-dist --no-interaction --no-progress
+          composer --working-dir=experiments/upload-resources/fixed update --prefer-dist --no-interaction --no-progress
+
+      - name: Run real HTTP resource comparison
+        run: python3 experiments/upload-resources/run.py --verify-package-references --output experiments/upload-resources/results.json
+
+      - name: Save measured results
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: upload-resources-php-${{ matrix.php }}
+          path: experiments/upload-resources/results.json
+          if-no-files-found: error

@@ -1,0 +1,6 @@
+/baseline/vendor/
+/baseline/composer.lock
+/fixed/vendor/
+/fixed/composer.lock
+/__pycache__/
+/results.json
